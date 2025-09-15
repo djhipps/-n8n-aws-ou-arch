@@ -8,3 +8,7 @@
 /dataSources/
 /dataSources.local.xml
 
+/.name
+/modules.xml
+/n8n-aws-ou-arch.iml
+/php.xml
