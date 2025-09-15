@@ -1,0 +1,212 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: n8n demo stack on ECS Fargate with EFS persistence, locked to one IP.
+  Uses existing VPC if provided, else creates a new VPC with fixed CIDRs.
+
+Parameters:
+  AllowedIP:
+    Type: String
+    Description: CIDR for allowed IP, e.g. 1.2.3.4/32
+
+  ExistingVPCId:
+    Type: String
+    Default: ""
+    Description: Optional. Provide an existing VPC ID. Leave blank to create a new VPC.
+
+  ExistingSubnetACidr:
+    Type: String
+    Default: ""
+    Description: If using Existing VPC, provide subnet CIDR for AZ A (must fit inside VPC range)
+
+  ExistingSubnetBCidr:
+    Type: String
+    Default: ""
+    Description: If using Existing VPC, provide subnet CIDR for AZ B (must fit inside VPC range)
+
+Conditions:
+  UseExistingVPC: !Not [!Equals [!Ref ExistingVPCId, ""]]
+  CreateNewVPC: !Equals [!Ref ExistingVPCId, ""]
+
+Resources:
+
+  # -----------------
+  # Networking
+  # -----------------
+  VPC:
+    Type: AWS::EC2::VPC
+    Condition: CreateNewVPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: n8n-demo-vpc
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !If [UseExistingVPC, !Ref ExistingVPCId, !Ref VPC]
+      CidrBlock: !If [UseExistingVPC, !Ref ExistingSubnetACidr, "10.20.1.0/24"]
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !If [UseExistingVPC, !Ref ExistingVPCId, !Ref VPC]
+      CidrBlock: !If [UseExistingVPC, !Ref ExistingSubnetBCidr, "10.20.2.0/24"]
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Condition: CreateNewVPC
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Condition: CreateNewVPC
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Condition: CreateNewVPC
+    Properties:
+      VpcId: !Ref VPC
+
+  Route:
+    Type: AWS::EC2::Route
+    Condition: CreateNewVPC
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetRouteTableAssociationA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateNewVPC
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref RouteTable
+
+  SubnetRouteTableAssociationB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateNewVPC
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref RouteTable
+
+  # -----------------
+  # Security
+  # -----------------
+  N8NSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow only from AllowedIP to n8n
+      VpcId: !If [UseExistingVPC, !Ref ExistingVPCId, !Ref VPC]
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5678
+          ToPort: 5678
+          CidrIp: !Ref AllowedIP
+
+  EFSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow ECS tasks to mount EFS
+      VpcId: !If [UseExistingVPC, !Ref ExistingVPCId, !Ref VPC]
+
+  # -----------------
+  # Persistence
+  # -----------------
+  FileSystem:
+    Type: AWS::EFS::FileSystem
+    Properties:
+      Encrypted: true
+      FileSystemTags:
+        - Key: Name
+          Value: n8n-demo-efs
+
+  MountTargetA:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId: !Ref PublicSubnetA
+      SecurityGroups: [!Ref EFSSecurityGroup]
+
+  MountTargetB:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId: !Ref PublicSubnetB
+      SecurityGroups: [!Ref EFSSecurityGroup]
+
+  # -----------------
+  # ECS + Fargate
+  # -----------------
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: n8n-demo-cluster
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: n8n-demo-task
+      Cpu: "512"
+      Memory: "1024"
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      ExecutionRoleArn: !Ref TaskExecutionRole
+      ContainerDefinitions:
+        - Name: n8n
+          Image: n8nio/n8n:latest
+          PortMappings:
+            - ContainerPort: 5678
+          Environment:
+            - Name: N8N_BASIC_AUTH_ACTIVE
+              Value: "true"
+            - Name: DB_TYPE
+              Value: "sqlite"
+          MountPoints:
+            - SourceVolume: n8n-data
+              ContainerPath: /home/node/.n8n
+      Volumes:
+        - Name: n8n-data
+          EFSVolumeConfiguration:
+            FilesystemId: !Ref FileSystem
+            TransitEncryption: ENABLED
+
+  ECSService:
+    Type: AWS::ECS::Service
+    DependsOn: [MountTargetA, MountTargetB]
+    Properties:
+      Cluster: !Ref ECSCluster
+      LaunchType: FARGATE
+      DesiredCount: 1
+      TaskDefinition: !Ref TaskDefinition
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          SecurityGroups: [!Ref N8NSecurityGroup, !Ref EFSSecurityGroup]
+          Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+
+Outputs:
+  N8NURL:
+    Description: n8n endpoint (public task IP)
+    Value: !Join ['', ['http://', !GetAtt ECSService.Name, ':5678']]
