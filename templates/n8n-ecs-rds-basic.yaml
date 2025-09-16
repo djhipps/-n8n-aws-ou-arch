@@ -1,30 +1,10 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: n8n demo stack on ECS Fargate with EFS persistence, locked to one IP.
-  Uses existing VPC if provided, else creates a new VPC with fixed CIDRs.
 
 Parameters:
   AllowedIP:
     Type: String
     Description: CIDR for allowed IP, e.g. 1.2.3.4/32
-
-  ExistingVPCId:
-    Type: String
-    Default: ""
-    Description: Optional. Provide an existing VPC ID. Leave blank to create a new VPC.
-
-  ExistingSubnetACidr:
-    Type: String
-    Default: ""
-    Description: If using Existing VPC, provide subnet CIDR for AZ A (must fit inside VPC range)
-
-  ExistingSubnetBCidr:
-    Type: String
-    Default: ""
-    Description: If using Existing VPC, provide subnet CIDR for AZ B (must fit inside VPC range)
-
-Conditions:
-  UseExistingVPC: !Not [!Equals [!Ref ExistingVPCId, ""]]
-  CreateNewVPC: !Equals [!Ref ExistingVPCId, ""]
 
 Resources:
 
@@ -33,9 +13,8 @@ Resources:
   # -----------------
   VPC:
     Type: AWS::EC2::VPC
-    Condition: CreateNewVPC
     Properties:
-      CidrBlock: 10.20.0.0/16
+      CidrBlock: 10.45.0.0/16
       EnableDnsSupport: true
       EnableDnsHostnames: true
       Tags:
@@ -45,39 +24,41 @@ Resources:
   PublicSubnetA:
     Type: AWS::EC2::Subnet
     Properties:
-      VpcId: !If [UseExistingVPC, !Ref ExistingVPCId, !Ref VPC]
-      CidrBlock: !If [UseExistingVPC, !Ref ExistingSubnetACidr, "10.20.1.0/24"]
+      VpcId: !Ref VPC
+      CidrBlock: 10.45.1.0/24
       AvailabilityZone: !Select [0, !GetAZs ""]
       MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: n8n-demo-subnet-a
 
   PublicSubnetB:
     Type: AWS::EC2::Subnet
     Properties:
-      VpcId: !If [UseExistingVPC, !Ref ExistingVPCId, !Ref VPC]
-      CidrBlock: !If [UseExistingVPC, !Ref ExistingSubnetBCidr, "10.20.2.0/24"]
+      VpcId: !Ref VPC
+      CidrBlock: 10.45.2.0/24
       AvailabilityZone: !Select [1, !GetAZs ""]
       MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: n8n-demo-subnet-b
 
   InternetGateway:
     Type: AWS::EC2::InternetGateway
-    Condition: CreateNewVPC
 
   VPCGatewayAttachment:
     Type: AWS::EC2::VPCGatewayAttachment
-    Condition: CreateNewVPC
     Properties:
       VpcId: !Ref VPC
       InternetGatewayId: !Ref InternetGateway
 
   RouteTable:
     Type: AWS::EC2::RouteTable
-    Condition: CreateNewVPC
     Properties:
       VpcId: !Ref VPC
 
   Route:
     Type: AWS::EC2::Route
-    Condition: CreateNewVPC
     DependsOn: VPCGatewayAttachment
     Properties:
       RouteTableId: !Ref RouteTable
@@ -86,14 +67,12 @@ Resources:
 
   SubnetRouteTableAssociationA:
     Type: AWS::EC2::SubnetRouteTableAssociation
-    Condition: CreateNewVPC
     Properties:
       SubnetId: !Ref PublicSubnetA
       RouteTableId: !Ref RouteTable
 
   SubnetRouteTableAssociationB:
     Type: AWS::EC2::SubnetRouteTableAssociation
-    Condition: CreateNewVPC
     Properties:
       SubnetId: !Ref PublicSubnetB
       RouteTableId: !Ref RouteTable
@@ -105,7 +84,7 @@ Resources:
     Type: AWS::EC2::SecurityGroup
     Properties:
       GroupDescription: Allow only from AllowedIP to n8n
-      VpcId: !If [UseExistingVPC, !Ref ExistingVPCId, !Ref VPC]
+      VpcId: !Ref VPC
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 5678
@@ -116,7 +95,7 @@ Resources:
     Type: AWS::EC2::SecurityGroup
     Properties:
       GroupDescription: Allow ECS tasks to mount EFS
-      VpcId: !If [UseExistingVPC, !Ref ExistingVPCId, !Ref VPC]
+      VpcId: !Ref VPC
 
   # -----------------
   # Persistence
@@ -208,5 +187,5 @@ Resources:
 
 Outputs:
   N8NURL:
-    Description: n8n endpoint (public task IP)
-    Value: !Join ['', ['http://', !GetAtt ECSService.Name, ':5678']]
+    Description: n8n endpoint (public task IP — use ECS console or `describe-tasks` to get it)
+    Value: "See ECS task Public IP on port 5678"
