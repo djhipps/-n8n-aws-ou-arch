@@ -183,14 +183,29 @@ Resources:
       TaskRoleArn: !Ref TaskRole
       ContainerDefinitions:
         - Name: n8n
-          Image: n8nio/n8n:latest
+          Image: n8nio/n8n:1.111.0
           PortMappings:
             - ContainerPort: 5678
           Environment:
             - Name: N8N_BASIC_AUTH_ACTIVE
               Value: "true"
-            # - Name: N8N_ENCRYPTION_KEY  # recommended to pin
-            #   Value: "<strong-random-key>"
+            # strongly recommended: keep stable across redeploys
+            - Name: N8N_ENCRYPTION_KEY
+              Value: "<generate-and-set-a-strong-random-key>"
+            # deprecation fixes
+            - Name: DB_SQLITE_POOL_SIZE
+              Value: "5"        # >0 to enable read pool
+            - Name: N8N_RUNNERS_ENABLED
+              Value: "true"     # future default, enable now
+            - Name: N8N_BLOCK_ENV_ACCESS_IN_NODE
+              Value: "true"     # set "false" only if you need env in Code Node
+          # optional health check; disable if you customized baseUrl/auth paths
+          HealthCheck:
+            Command: ["CMD-SHELL", "curl -fsS http://127.0.0.1:5678/healthz || exit 1"]
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 60
           MountPoints:
             - SourceVolume: n8n-data
               ContainerPath: /home/node/.n8n
@@ -207,7 +222,7 @@ Resources:
             TransitEncryption: ENABLED
             AuthorizationConfig:
               AccessPointId: !Ref EFSAccessPoint
-              Iam: ENABLED  # why: enforce AP + uid/gid 1000
+              Iam: ENABLED
 
   ECSService:
     Type: AWS::ECS::Service
