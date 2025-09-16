@@ -1,5 +1,6 @@
+# file: n8n-ecs-efs-basic.yaml
 AWSTemplateFormatVersion: '2010-09-09'
-Description: n8n demo stack on ECS Fargate with EFS persistence, locked to one IP.
+Description: n8n on ECS Fargate + EFS (Access Point for uid 1000)
 
 Parameters:
   AllowedIP:
@@ -8,18 +9,12 @@ Parameters:
 
 Resources:
 
-  # -----------------
-  # Networking
-  # -----------------
   VPC:
     Type: AWS::EC2::VPC
     Properties:
       CidrBlock: 10.45.0.0/16
       EnableDnsSupport: true
       EnableDnsHostnames: true
-      Tags:
-        - Key: Name
-          Value: n8n-demo-vpc
 
   PublicSubnetA:
     Type: AWS::EC2::Subnet
@@ -28,9 +23,6 @@ Resources:
       CidrBlock: 10.45.1.0/24
       AvailabilityZone: !Select [0, !GetAZs ""]
       MapPublicIpOnLaunch: true
-      Tags:
-        - Key: Name
-          Value: n8n-demo-subnet-a
 
   PublicSubnetB:
     Type: AWS::EC2::Subnet
@@ -39,9 +31,6 @@ Resources:
       CidrBlock: 10.45.2.0/24
       AvailabilityZone: !Select [1, !GetAZs ""]
       MapPublicIpOnLaunch: true
-      Tags:
-        - Key: Name
-          Value: n8n-demo-subnet-b
 
   InternetGateway:
     Type: AWS::EC2::InternetGateway
@@ -77,13 +66,10 @@ Resources:
       SubnetId: !Ref PublicSubnetB
       RouteTableId: !Ref RouteTable
 
-  # -----------------
-  # Security
-  # -----------------
   N8NSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Allow only from AllowedIP to n8n
+      GroupDescription: Allow n8n UI from AllowedIP
       VpcId: !Ref VPC
       SecurityGroupIngress:
         - IpProtocol: tcp
@@ -94,19 +80,34 @@ Resources:
   EFSSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Allow ECS tasks to mount EFS
+      GroupDescription: Allow NFS from ECS tasks
       VpcId: !Ref VPC
+      SecurityGroupIngress:
+        # why: NFS is 2049, restrict to task SG
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref N8NSecurityGroup
 
-  # -----------------
-  # Persistence
-  # -----------------
   FileSystem:
     Type: AWS::EFS::FileSystem
     Properties:
       Encrypted: true
-      FileSystemTags:
-        - Key: Name
-          Value: n8n-demo-efs
+
+  # EFS Access Point that forces uid/gid 1000 and creates a writable root
+  EFSAccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Properties:
+      FileSystemId: !Ref FileSystem
+      PosixUser:
+        Uid: "1000"
+        Gid: "1000"
+      RootDirectory:
+        Path: /n8n
+        CreationInfo:
+          OwnerUid: "1000"
+          OwnerGid: "1000"
+          Permissions: "750"
 
   MountTargetA:
     Type: AWS::EFS::MountTarget
@@ -122,9 +123,12 @@ Resources:
       SubnetId: !Ref PublicSubnetB
       SecurityGroups: [!Ref EFSSecurityGroup]
 
-  # -----------------
-  # ECS + Fargate
-  # -----------------
+  N8NLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/n8n-demo
+      RetentionInDays: 14
+
   ECSCluster:
     Type: AWS::ECS::Cluster
     Properties:
@@ -142,6 +146,19 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        # why: required when using EFS IAM auth with an Access Point
+        - PolicyName: EfsClientPermissions
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - elasticfilesystem:ClientMount
+                  - elasticfilesystem:ClientWrite
+                Resource:
+                  - !Sub arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:file-system/${FileSystem}
+                  - !GetAtt EFSAccessPoint.Arn
 
   TaskDefinition:
     Type: AWS::ECS::TaskDefinition
@@ -160,16 +177,26 @@ Resources:
           Environment:
             - Name: N8N_BASIC_AUTH_ACTIVE
               Value: "true"
-            - Name: DB_TYPE
-              Value: "sqlite"
+            # optional but recommended to avoid regen noise:
+            # - Name: N8N_ENCRYPTION_KEY
+            #   Value: "<set-a-strong-random-key>"
           MountPoints:
             - SourceVolume: n8n-data
               ContainerPath: /home/node/.n8n
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref N8NLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
       Volumes:
         - Name: n8n-data
           EFSVolumeConfiguration:
             FilesystemId: !Ref FileSystem
             TransitEncryption: ENABLED
+            AuthorizationConfig:
+              AccessPointId: !Ref EFSAccessPoint
+              Iam: ENABLED  # enforce AP + uid/gid 1000
 
   ECSService:
     Type: AWS::ECS::Service
@@ -179,13 +206,14 @@ Resources:
       LaunchType: FARGATE
       DesiredCount: 1
       TaskDefinition: !Ref TaskDefinition
+      EnableExecuteCommand: true
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: ENABLED
-          SecurityGroups: [!Ref N8NSecurityGroup, !Ref EFSSecurityGroup]
+          SecurityGroups: [!Ref N8NSecurityGroup]
           Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
 
 Outputs:
-  N8NURL:
-    Description: n8n endpoint (public task IP — use ECS console or `describe-tasks` to get it)
-    Value: "See ECS task Public IP on port 5678"
+  Notes:
+    Description: Use ECS Exec to verify egress and EFS write now succeeds
+    Value: aws ecs execute-command --cluster n8n-demo-cluster --task <TASK_ARN> --container n8n --interactive --command "sh -lc 'id; touch /home/node/.n8n/test && ls -l /home/node/.n8n && curl -s https://ifconfig.me; echo'"
