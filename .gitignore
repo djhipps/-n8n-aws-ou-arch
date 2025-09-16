@@ -12,3 +12,5 @@
 /modules.xml
 /n8n-aws-ou-arch.iml
 /php.xml
+
+/.idea/*
