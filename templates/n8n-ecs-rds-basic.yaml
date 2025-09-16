@@ -1,21 +1,16 @@
-# file: n8n-ecs-rds-basic.yaml
+# file: infra/n8n-ecs-secrets.yaml
 AWSTemplateFormatVersion: '2010-09-09'
-Description: n8n on ECS Fargate + EFS (Access Point, TaskRole, CloudWatch logs)
+Description: n8n on ECS Fargate + EFS Access Point + Secrets Manager + CloudWatch logs
 
 Parameters:
   AllowedIP:
     Type: String
     Description: CIDR for allowed IP, e.g. 1.2.3.4/32
-  EncryptionKey:
+  N8NEncryptionSecretArn:
     Type: String
-    NoEcho: true
-    Description: n8n encryption key; must match /home/node/.n8n/config or delete that file first
+    Description: ARN of the Secrets Manager secret that contains JSON key N8N_ENCRYPTION_KEY
 
 Resources:
-
-  # -----------------
-  # Networking
-  # -----------------
   VPC:
     Type: AWS::EC2::VPC
     Properties:
@@ -73,9 +68,6 @@ Resources:
       SubnetId: !Ref PublicSubnetB
       RouteTableId: !Ref RouteTable
 
-  # -----------------
-  # Security
-  # -----------------
   N8NSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -98,9 +90,6 @@ Resources:
           ToPort: 2049
           SourceSecurityGroupId: !Ref N8NSecurityGroup
 
-  # -----------------
-  # EFS (with Access Point for uid/gid 1000)
-  # -----------------
   FileSystem:
     Type: AWS::EFS::FileSystem
     Properties:
@@ -110,9 +99,7 @@ Resources:
     Type: AWS::EFS::AccessPoint
     Properties:
       FileSystemId: !Ref FileSystem
-      PosixUser:
-        Uid: "1000"
-        Gid: "1000"
+      PosixUser: { Uid: "1000", Gid: "1000" }
       RootDirectory:
         Path: /n8n
         CreationInfo:
@@ -134,24 +121,17 @@ Resources:
       SubnetId: !Ref PublicSubnetB
       SecurityGroups: [!Ref EFSSecurityGroup]
 
-  # -----------------
-  # Observability
-  # -----------------
   N8NLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: /ecs/n8n
       RetentionInDays: 14
 
-  # -----------------
-  # ECS
-  # -----------------
   ECSCluster:
     Type: AWS::ECS::Cluster
     Properties:
       ClusterName: n8n-cluster
 
-  # Execution role: pull image, push logs
   TaskExecutionRole:
     Type: AWS::IAM::Role
     Properties:
@@ -163,8 +143,15 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: ReadN8NEncryptionSecret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref N8NEncryptionSecretArn
 
-  # Task role: required for EFS IAM auth
   TaskRole:
     Type: AWS::IAM::Role
     Properties:
@@ -203,10 +190,9 @@ Resources:
           PortMappings:
             - ContainerPort: 5678
           Environment:
-            - Name: N8N_BASIC_AUTH_ACTIVE
-              Value: "true"
-            - Name: N8N_ENCRYPTION_KEY
-              Value: !Ref EncryptionKey
+            # make the data dir predictable and match the mount path
+            - Name: N8N_USER_FOLDER
+              Value: "/data"
             - Name: DB_SQLITE_POOL_SIZE
               Value: "5"
             - Name: N8N_RUNNERS_ENABLED
@@ -215,15 +201,24 @@ Resources:
               Value: "true"
             - Name: N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS
               Value: "true"
+            - Name: QUEUE_HEALTH_CHECK_ACTIVE
+              Value: "true"
+            - Name: N8N_METRICS
+              Value: "true"
+            - Name: N8N_BASIC_AUTH_ACTIVE
+              Value: "true"
+          Secrets:
+            - Name: N8N_ENCRYPTION_KEY
+              ValueFrom: !Sub "${N8NEncryptionSecretArn}:N8N_ENCRYPTION_KEY::"
           HealthCheck:
             Command: ["CMD-SHELL", "curl -fsS http://127.0.0.1:5678/healthz || exit 1"]
             Interval: 30
             Timeout: 5
             Retries: 3
-            StartPeriod: 60
+            StartPeriod: 120
           MountPoints:
             - SourceVolume: n8n-data
-              ContainerPath: /home/node/.n8n
+              ContainerPath: /data              # <- EFS mounted here
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -251,10 +246,10 @@ Resources:
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: ENABLED
-          SecurityGroups: [!Ref N8NSecurityGroup]   # do NOT attach EFSSecurityGroup here
+          SecurityGroups: [!Ref N8NSecurityGroup]
           Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
 
 Outputs:
-  Notes:
-    Description: ECS Exec to verify write + egress
-    Value: aws ecs execute-command --cluster n8n-cluster --task <TASK_ARN> --container n8n --interactive --command "sh -lc 'id; touch /home/node/.n8n/ok && ls -l /home/node/.n8n; curl -s https://ifconfig.me; echo'"
+  RuntimeChecks:
+    Description: ECS Exec checks to validate mounts and folder
+    Value: "cat /proc/mounts | grep -E 'nfs|elastic'; echo $N8N_USER_FOLDER; ls -al /data"
