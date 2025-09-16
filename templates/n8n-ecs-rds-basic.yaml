@@ -1,14 +1,21 @@
-# file: n8n-ecs-efs-basic.yaml
+# file: n8n-ecs-rds-basic.yaml
 AWSTemplateFormatVersion: '2010-09-09'
-Description: n8n on ECS Fargate + EFS (Access Point + IAM auth fixed with TaskRole)
+Description: n8n on ECS Fargate + EFS (Access Point, TaskRole, CloudWatch logs)
 
 Parameters:
   AllowedIP:
     Type: String
     Description: CIDR for allowed IP, e.g. 1.2.3.4/32
+  EncryptionKey:
+    Type: String
+    NoEcho: true
+    Description: n8n encryption key; must match /home/node/.n8n/config or delete that file first
 
 Resources:
 
+  # -----------------
+  # Networking
+  # -----------------
   VPC:
     Type: AWS::EC2::VPC
     Properties:
@@ -66,6 +73,9 @@ Resources:
       SubnetId: !Ref PublicSubnetB
       RouteTableId: !Ref RouteTable
 
+  # -----------------
+  # Security
+  # -----------------
   N8NSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -83,12 +93,14 @@ Resources:
       GroupDescription: Allow NFS from ECS tasks
       VpcId: !Ref VPC
       SecurityGroupIngress:
-        # why: NFS is 2049, restrict to task SG
         - IpProtocol: tcp
           FromPort: 2049
           ToPort: 2049
           SourceSecurityGroupId: !Ref N8NSecurityGroup
 
+  # -----------------
+  # EFS (with Access Point for uid/gid 1000)
+  # -----------------
   FileSystem:
     Type: AWS::EFS::FileSystem
     Properties:
@@ -122,16 +134,22 @@ Resources:
       SubnetId: !Ref PublicSubnetB
       SecurityGroups: [!Ref EFSSecurityGroup]
 
+  # -----------------
+  # Observability
+  # -----------------
   N8NLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
-      LogGroupName: /ecs/n8n-demo
+      LogGroupName: /ecs/n8n
       RetentionInDays: 14
 
+  # -----------------
+  # ECS
+  # -----------------
   ECSCluster:
     Type: AWS::ECS::Cluster
     Properties:
-      ClusterName: n8n-demo-cluster
+      ClusterName: n8n-cluster
 
   # Execution role: pull image, push logs
   TaskExecutionRole:
@@ -141,13 +159,12 @@ Resources:
         Version: "2012-10-17"
         Statement:
           - Effect: Allow
-            Principal:
-              Service: ecs-tasks.amazonaws.com
+            Principal: { Service: ecs-tasks.amazonaws.com }
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
 
-  # Task role: EFS IAM auth lives here (not in the execution role)
+  # Task role: required for EFS IAM auth
   TaskRole:
     Type: AWS::IAM::Role
     Properties:
@@ -155,8 +172,7 @@ Resources:
         Version: "2012-10-17"
         Statement:
           - Effect: Allow
-            Principal:
-              Service: ecs-tasks.amazonaws.com
+            Principal: { Service: ecs-tasks.amazonaws.com }
             Action: sts:AssumeRole
       Policies:
         - PolicyName: EfsClientPermissions
@@ -174,7 +190,7 @@ Resources:
   TaskDefinition:
     Type: AWS::ECS::TaskDefinition
     Properties:
-      Family: n8n-demo-task
+      Family: n8n-task
       Cpu: "512"
       Memory: "1024"
       NetworkMode: awsvpc
@@ -189,17 +205,16 @@ Resources:
           Environment:
             - Name: N8N_BASIC_AUTH_ACTIVE
               Value: "true"
-            # strongly recommended: keep stable across redeploys
             - Name: N8N_ENCRYPTION_KEY
-              Value: "<generate-and-set-a-strong-random-key>"
-            # deprecation fixes
+              Value: !Ref EncryptionKey
             - Name: DB_SQLITE_POOL_SIZE
-              Value: "5"        # >0 to enable read pool
+              Value: "5"
             - Name: N8N_RUNNERS_ENABLED
-              Value: "true"     # future default, enable now
+              Value: "true"
             - Name: N8N_BLOCK_ENV_ACCESS_IN_NODE
-              Value: "true"     # set "false" only if you need env in Code Node
-          # optional health check; disable if you customized baseUrl/auth paths
+              Value: "true"
+            - Name: N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS
+              Value: "true"
           HealthCheck:
             Command: ["CMD-SHELL", "curl -fsS http://127.0.0.1:5678/healthz || exit 1"]
             Interval: 30
@@ -236,10 +251,10 @@ Resources:
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: ENABLED
-          SecurityGroups: [!Ref N8NSecurityGroup]
+          SecurityGroups: [!Ref N8NSecurityGroup]   # do NOT attach EFSSecurityGroup here
           Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
 
 Outputs:
   Notes:
-    Description: Verify write + internet from inside the task
-    Value: aws ecs execute-command --cluster n8n-demo-cluster --task <TASK_ARN> --container n8n --interactive --command "sh -lc 'id; touch /home/node/.n8n/ok && ls -l /home/node/.n8n; curl -s https://ifconfig.me; echo'"
+    Description: ECS Exec to verify write + egress
+    Value: aws ecs execute-command --cluster n8n-cluster --task <TASK_ARN> --container n8n --interactive --command "sh -lc 'id; touch /home/node/.n8n/ok && ls -l /home/node/.n8n; curl -s https://ifconfig.me; echo'"
