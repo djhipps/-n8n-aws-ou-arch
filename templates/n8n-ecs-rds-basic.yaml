@@ -1,6 +1,6 @@
 # file: n8n-ecs-efs-basic.yaml
 AWSTemplateFormatVersion: '2010-09-09'
-Description: n8n on ECS Fargate + EFS (Access Point for uid 1000)
+Description: n8n on ECS Fargate + EFS (Access Point + IAM auth fixed with TaskRole)
 
 Parameters:
   AllowedIP:
@@ -94,7 +94,6 @@ Resources:
     Properties:
       Encrypted: true
 
-  # EFS Access Point that forces uid/gid 1000 and creates a writable root
   EFSAccessPoint:
     Type: AWS::EFS::AccessPoint
     Properties:
@@ -134,6 +133,7 @@ Resources:
     Properties:
       ClusterName: n8n-demo-cluster
 
+  # Execution role: pull image, push logs
   TaskExecutionRole:
     Type: AWS::IAM::Role
     Properties:
@@ -146,8 +146,19 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  # Task role: EFS IAM auth lives here (not in the execution role)
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
       Policies:
-        # why: required when using EFS IAM auth with an Access Point
         - PolicyName: EfsClientPermissions
           PolicyDocument:
             Version: "2012-10-17"
@@ -169,6 +180,7 @@ Resources:
       NetworkMode: awsvpc
       RequiresCompatibilities: [FARGATE]
       ExecutionRoleArn: !Ref TaskExecutionRole
+      TaskRoleArn: !Ref TaskRole
       ContainerDefinitions:
         - Name: n8n
           Image: n8nio/n8n:latest
@@ -177,9 +189,8 @@ Resources:
           Environment:
             - Name: N8N_BASIC_AUTH_ACTIVE
               Value: "true"
-            # optional but recommended to avoid regen noise:
-            # - Name: N8N_ENCRYPTION_KEY
-            #   Value: "<set-a-strong-random-key>"
+            # - Name: N8N_ENCRYPTION_KEY  # recommended to pin
+            #   Value: "<strong-random-key>"
           MountPoints:
             - SourceVolume: n8n-data
               ContainerPath: /home/node/.n8n
@@ -196,7 +207,7 @@ Resources:
             TransitEncryption: ENABLED
             AuthorizationConfig:
               AccessPointId: !Ref EFSAccessPoint
-              Iam: ENABLED  # enforce AP + uid/gid 1000
+              Iam: ENABLED  # why: enforce AP + uid/gid 1000
 
   ECSService:
     Type: AWS::ECS::Service
@@ -215,5 +226,5 @@ Resources:
 
 Outputs:
   Notes:
-    Description: Use ECS Exec to verify egress and EFS write now succeeds
-    Value: aws ecs execute-command --cluster n8n-demo-cluster --task <TASK_ARN> --container n8n --interactive --command "sh -lc 'id; touch /home/node/.n8n/test && ls -l /home/node/.n8n && curl -s https://ifconfig.me; echo'"
+    Description: Verify write + internet from inside the task
+    Value: aws ecs execute-command --cluster n8n-demo-cluster --task <TASK_ARN> --container n8n --interactive --command "sh -lc 'id; touch /home/node/.n8n/ok && ls -l /home/node/.n8n; curl -s https://ifconfig.me; echo'"
