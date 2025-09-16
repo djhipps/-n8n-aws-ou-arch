@@ -1,14 +1,13 @@
-# file: infra/n8n-ecs-secrets.yaml
 AWSTemplateFormatVersion: '2010-09-09'
-Description: n8n on ECS Fargate + EFS Access Point + Secrets Manager + CloudWatch logs
+Description: n8n on ECS Fargate with EFS Access Point, IP-restricted SG, Secrets Manager, CloudWatch logs
 
 Parameters:
   AllowedIP:
     Type: String
-    Description: CIDR for allowed IP, e.g. 1.2.3.4/32
+    Description: Single CIDR allowed to reach n8n (e.g., 1.2.3.4/32)
   N8NEncryptionSecretArn:
     Type: String
-    Description: ARN of the Secrets Manager secret that contains JSON key N8N_ENCRYPTION_KEY
+    Description: Secrets Manager ARN that contains JSON key N8N_ENCRYPTION_KEY
 
 Resources:
   VPC:
@@ -71,7 +70,7 @@ Resources:
   N8NSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Allow n8n UI from AllowedIP
+      GroupDescription: Allow n8n from AllowedIP only
       VpcId: !Ref VPC
       SecurityGroupIngress:
         - IpProtocol: tcp
@@ -82,7 +81,7 @@ Resources:
   EFSSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Allow NFS from ECS tasks
+      GroupDescription: Allow NFS from n8n task only
       VpcId: !Ref VPC
       SecurityGroupIngress:
         - IpProtocol: tcp
@@ -99,7 +98,9 @@ Resources:
     Type: AWS::EFS::AccessPoint
     Properties:
       FileSystemId: !Ref FileSystem
-      PosixUser: { Uid: "1000", Gid: "1000" }
+      PosixUser:
+        Uid: "1000"
+        Gid: "1000"
       RootDirectory:
         Path: /n8n
         CreationInfo:
@@ -112,14 +113,16 @@ Resources:
     Properties:
       FileSystemId: !Ref FileSystem
       SubnetId: !Ref PublicSubnetA
-      SecurityGroups: [!Ref EFSSecurityGroup]
+      SecurityGroups:
+        - !Ref EFSSecurityGroup
 
   MountTargetB:
     Type: AWS::EFS::MountTarget
     Properties:
       FileSystemId: !Ref FileSystem
       SubnetId: !Ref PublicSubnetB
-      SecurityGroups: [!Ref EFSSecurityGroup]
+      SecurityGroups:
+        - !Ref EFSSecurityGroup
 
   N8NLogGroup:
     Type: AWS::Logs::LogGroup
@@ -136,17 +139,18 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
-        Version: "2012-10-17"
+        Version: '2012-10-17'
         Statement:
           - Effect: Allow
-            Principal: { Service: ecs-tasks.amazonaws.com }
+            Principal:
+              Service: ecs-tasks.amazonaws.com
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
       Policies:
         - PolicyName: ReadN8NEncryptionSecret
           PolicyDocument:
-            Version: "2012-10-17"
+            Version: '2012-10-17'
             Statement:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
@@ -156,15 +160,16 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
-        Version: "2012-10-17"
+        Version: '2012-10-17'
         Statement:
           - Effect: Allow
-            Principal: { Service: ecs-tasks.amazonaws.com }
+            Principal:
+              Service: ecs-tasks.amazonaws.com
             Action: sts:AssumeRole
       Policies:
         - PolicyName: EfsClientPermissions
           PolicyDocument:
-            Version: "2012-10-17"
+            Version: '2012-10-17'
             Statement:
               - Effect: Allow
                 Action:
@@ -181,29 +186,35 @@ Resources:
       Cpu: "512"
       Memory: "1024"
       NetworkMode: awsvpc
-      RequiresCompatibilities: [FARGATE]
+      RequiresCompatibilities:
+        - FARGATE
       ExecutionRoleArn: !Ref TaskExecutionRole
       TaskRoleArn: !Ref TaskRole
+      EphemeralStorage:
+        SizeInGiB: 40
       ContainerDefinitions:
         - Name: n8n
           Image: n8nio/n8n:1.111.0
+          Essential: true
           PortMappings:
             - ContainerPort: 5678
+          LinuxParameters:
+            InitProcessEnabled: true
+          StopTimeout: 60
           Environment:
-            # make the data dir predictable and match the mount path
             - Name: N8N_USER_FOLDER
               Value: "/data"
             - Name: DB_SQLITE_POOL_SIZE
               Value: "5"
             - Name: N8N_RUNNERS_ENABLED
               Value: "true"
-            - Name: N8N_BLOCK_ENV_ACCESS_IN_NODE
-              Value: "true"
-            - Name: N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS
-              Value: "true"
             - Name: QUEUE_HEALTH_CHECK_ACTIVE
               Value: "true"
             - Name: N8N_METRICS
+              Value: "true"
+            - Name: N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS
+              Value: "true"
+            - Name: N8N_BLOCK_ENV_ACCESS_IN_NODE
               Value: "true"
             - Name: N8N_BASIC_AUTH_ACTIVE
               Value: "true"
@@ -211,20 +222,22 @@ Resources:
             - Name: N8N_ENCRYPTION_KEY
               ValueFrom: !Sub "${N8NEncryptionSecretArn}:N8N_ENCRYPTION_KEY::"
           HealthCheck:
-            Command: ["CMD-SHELL", "curl -fsS http://127.0.0.1:5678/healthz || exit 1"]
+            Command:
+              - CMD-SHELL
+              - curl -fsS http://127.0.0.1:5678/healthz || exit 1
             Interval: 30
             Timeout: 5
             Retries: 3
-            StartPeriod: 120
-          MountPoints:
-            - SourceVolume: n8n-data
-              ContainerPath: /data              # <- EFS mounted here
+            StartPeriod: 180
           LogConfiguration:
             LogDriver: awslogs
             Options:
-              awslogs-group: !Ref N8NLogGroup
+              awslogs-group: /ecs/n8n
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: ecs
+          MountPoints:
+            - SourceVolume: n8n-data
+              ContainerPath: /data
       Volumes:
         - Name: n8n-data
           EFSVolumeConfiguration:
@@ -236,7 +249,9 @@ Resources:
 
   ECSService:
     Type: AWS::ECS::Service
-    DependsOn: [MountTargetA, MountTargetB]
+    DependsOn:
+      - MountTargetA
+      - MountTargetB
     Properties:
       Cluster: !Ref ECSCluster
       LaunchType: FARGATE
@@ -246,10 +261,13 @@ Resources:
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: ENABLED
-          SecurityGroups: [!Ref N8NSecurityGroup]
-          Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+          SecurityGroups:
+            - !Ref N8NSecurityGroup
+          Subnets:
+            - !Ref PublicSubnetA
+            - !Ref PublicSubnetB
 
 Outputs:
-  RuntimeChecks:
-    Description: ECS Exec checks to validate mounts and folder
-    Value: "cat /proc/mounts | grep -E 'nfs|elastic'; echo $N8N_USER_FOLDER; ls -al /data"
+  EndpointNote:
+    Description: Use the task Public IP on port 5678 (restricted to AllowedIP)
+    Value: "ECS → Clusters → n8n-cluster → Service → Tasks → Public IP :5678"
