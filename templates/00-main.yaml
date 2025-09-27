@@ -1,0 +1,65 @@
+# =========================
+# 00-main.yaml (Root Stack)
+# =========================
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Root stack for n8n ECS deployment split into network, EFS, containers.
+
+Parameters:
+  AllowedIP:
+    Type: String
+    Description: Single CIDR allowed to reach n8n (e.g., 1.2.3.4/32)
+  N8NEncryptionSecretArn:
+    Type: String
+    Description: Secrets Manager ARN that contains JSON key N8N_ENCRYPTION_KEY
+  VpcCIDR:
+    Type: String
+    Default: 10.45.0.0/16
+  PublicSubnetACIDR:
+    Type: String
+    Default: 10.45.1.0/24
+  PublicSubnetBCIDR:
+    Type: String
+    Default: 10.45.2.0/24
+
+Resources:
+  NetworkStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      StackName: !Sub "${AWS::StackName}-network"
+      TemplateURL: ./01-network.yaml
+      Parameters:
+        AllowedIP: !Ref AllowedIP
+        VpcCIDR: !Ref VpcCIDR
+        PublicSubnetACIDR: !Ref PublicSubnetACIDR
+        PublicSubnetBCIDR: !Ref PublicSubnetBCIDR
+
+  EFSStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      StackName: !Sub "${AWS::StackName}-efs"
+      TemplateURL: ./01-efs.yaml
+      Parameters:
+        VpcId: !GetAtt NetworkStack.Outputs.VpcId
+        SubnetA: !GetAtt NetworkStack.Outputs.PublicSubnetA
+        SubnetB: !GetAtt NetworkStack.Outputs.PublicSubnetB
+        SecurityGroup: !GetAtt NetworkStack.Outputs.N8NSecurityGroup
+
+  # Comment this for first build
+  ContainersStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      StackName: !Sub "${AWS::StackName}-containers"
+      TemplateURL: ./02-containers.yaml
+      Parameters:
+        VpcId: !GetAtt NetworkStack.Outputs.VpcId
+        SubnetA: !GetAtt NetworkStack.Outputs.PublicSubnetA
+        SubnetB: !GetAtt NetworkStack.Outputs.PublicSubnetB
+        SecurityGroup: !GetAtt NetworkStack.Outputs.N8NSecurityGroup
+        FileSystemId: !GetAtt EFSStack.Outputs.FileSystemId
+        N8NEncryptionSecretArn: !Ref N8NEncryptionSecretArn
+
+Outputs:
+  VpcId:
+    Value: !GetAtt NetworkStack.Outputs.VpcId
+  FileSystemId:
+    Value: !GetAtt EFSStack.Outputs.FileSystemId

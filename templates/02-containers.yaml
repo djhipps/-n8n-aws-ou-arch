@@ -1,0 +1,85 @@
+# =========================
+# 02-containers.yaml
+# =========================
+AWSTemplateFormatVersion: "2010-09-09"
+Description: ECS Fargate service for n8n with EFS and secret.
+
+Parameters:
+  VpcId:
+    Type: String
+  SubnetA:
+    Type: String
+  SubnetB:
+    Type: String
+  SecurityGroup:
+    Type: String
+  FileSystemId:
+    Type: String
+  N8NEncryptionSecretArn:
+    Type: String
+
+Resources:
+  Cluster:
+    Type: AWS::ECS::Cluster
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: n8n-task
+      Cpu: "512"
+      Memory: "1024"
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      ExecutionRoleArn: !Ref TaskExecutionRole
+      ContainerDefinitions:
+        - Name: n8n
+          Image: n8nio/n8n:latest
+          PortMappings:
+            - ContainerPort: 5678
+          Environment:
+            - Name: N8N_BASIC_AUTH_ACTIVE
+              Value: "true"
+            - Name: N8N_BASIC_AUTH_USER
+              Value: "admin"
+          Secrets:
+            - Name: N8N_ENCRYPTION_KEY
+              ValueFrom: !Ref N8NEncryptionSecretArn
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: /ecs/n8n
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
+          MountPoints:
+            - SourceVolume: n8nEFS
+              ContainerPath: /home/node/.n8n
+      Volumes:
+        - Name: n8nEFS
+          EFSVolumeConfiguration:
+            FilesystemId: !Ref FileSystemId
+
+  Service:
+    Type: AWS::ECS::Service
+    Properties:
+      Cluster: !Ref Cluster
+      DesiredCount: 1
+      LaunchType: FARGATE
+      TaskDefinition: !Ref TaskDefinition
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref SubnetA, !Ref SubnetB]
+          SecurityGroups: [!Ref SecurityGroup]
